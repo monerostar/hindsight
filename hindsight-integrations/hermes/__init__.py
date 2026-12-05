@@ -119,6 +119,74 @@ def _with_relayed_note(context: str | None) -> str:
     return f"{context}. {_RELAYED_CONTENT_NOTE}" if context else _RELAYED_CONTENT_NOTE
 
 
+# Hermes fences the recalled-memory block it injects into a turn between these tags
+# (``build_memory_context_block``). That block is the memory system's own output. On
+# list-content turns it is also a durable part of the user message, and a reply can
+# quote it verbatim — so the raw turn text a provider receives can carry the whole
+# block. Re-retaining it would archive the bank's own recalled prose as if the
+# conversation had said it, and consolidation then repeats identical rows across
+# banks (the prose-echo loop). Turn retains therefore strip complete spans, and the
+# tail an unterminated opening tag leaves, the same way the harness scrubber does.
+_MEMORY_CONTEXT_OPEN = "<memory-context>"
+_MEMORY_CONTEXT_SPAN_RE = re.compile(
+    r"(?ims)^[ \t]*<memory-context>[ \t]*\r?\n.*?^[ \t]*</memory-context>[ \t]*\r?\n?"
+)
+_MEMORY_CONTEXT_TAIL_RE = re.compile(r"(?ims)^[ \t]*<memory-context>.*\Z")
+# Tool-call preview lines re-render JSON arguments, so a pasted span arrives with its newlines
+# escaped and no longer block-shaped. Those short preview lines get the inline rule; turn
+# content keeps the block-shape rule so prose that mentions both tags is never amputated.
+_MEMORY_CONTEXT_INLINE_RE = re.compile(r"(?is)<memory-context>.*?</memory-context>")
+
+
+def _strip_memory_context(text: str | None, *, inline: bool = False) -> str:
+    """Drop fenced recalled-memory spans from text bound for an automatic retain.
+
+    Only block-shaped spans are removed (a tag at line start): prose that merely
+    mentions the tag — a receipt quoting the fence, say — is left alone. An
+    unterminated span drops its tail, like the harness scrubber's flush: leaking a
+    partial block into the bank is worse than losing a truncated line.
+    """
+    if not isinstance(text, str) or "<memory-context" not in text.lower():
+        return text if isinstance(text, str) else ""
+    stripped = _MEMORY_CONTEXT_SPAN_RE.sub("", text)
+    if inline:
+        stripped = _MEMORY_CONTEXT_INLINE_RE.sub("", stripped)
+    return _MEMORY_CONTEXT_TAIL_RE.sub("", stripped)
+
+
+def _scrub_transcript_for_retain(messages: list[Any]) -> list[Any]:
+    """Copy Hermes' transcript with memory-context spans stripped from the text the
+    server reads: each message's ``content`` (string or multimodal text parts) and
+    ``api_content`` sidecar, which carries the exact injected bytes on user rows.
+    Never mutates the caller's list or message dicts."""
+    scrubbed: list[Any] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            scrubbed.append(msg)
+            continue
+        clean = dict(msg)
+        for key in ("content", "api_content"):
+            value = clean.get(key)
+            if isinstance(value, str):
+                stripped = _strip_memory_context(value)
+                if stripped != value:
+                    clean[key] = stripped
+            elif isinstance(value, list):
+                parts: list[Any] = []
+                changed = False
+                for part in value:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        stripped = _strip_memory_context(part["text"])
+                        if stripped != part["text"]:
+                            part = {**part, "text": stripped}
+                            changed = True
+                    parts.append(part)
+                if changed:
+                    clean[key] = parts
+        scrubbed.append(clean)
+    return scrubbed
+
+
 class _ToolFunction(BaseModel):
     name: str = "unknown"
     arguments: Any = None  # a JSON string in OpenAI's shape; some providers send the object
@@ -171,7 +239,9 @@ def _tool_call_lines(messages: List[Any] | None) -> List[str]:
     lines = [f"Tool call: {fn.name}({_format_arguments(fn.arguments)})" for fn in calls[:_MAX_TOOL_CALLS_PER_TURN]]
     if len(calls) > _MAX_TOOL_CALLS_PER_TURN:
         lines.append(f"... and {len(calls) - _MAX_TOOL_CALLS_PER_TURN} more tool calls")
-    return lines
+    # An argument can quote recalled memory (a file edit pasting it, say); never re-archive it.
+    # inline=True: the preview re-renders JSON args, so a pasted span is not block-shaped there.
+    return [_strip_memory_context(line, inline=True) for line in lines]
 
 
 def _bot_label(turn_author: Dict[str, Any] | None) -> str | None:
@@ -2507,6 +2577,14 @@ class HindsightMemoryProvider(MemoryProvider):
         if session_id:
             self._session_id = str(session_id).strip()
 
+        # The injected recalled-memory block must not re-enter the bank it was recalled
+        # from (see _strip_memory_context). A turn that carried nothing else retains nothing.
+        user_content = _strip_memory_context(user_content)
+        assistant_content = _strip_memory_context(assistant_content)
+        if not user_content.strip() and not assistant_content.strip():
+            logger.debug("sync_turn: skipped turn that carried only injected memory context")
+            return
+
         self._session_turns.append(
             json.dumps(
                 self._build_turn_messages(
@@ -2849,7 +2927,9 @@ class HindsightMemoryProvider(MemoryProvider):
             raise RuntimeError("Hindsight cannot write from this run, so it cannot checkpoint")
         # default=str: an odd value in a message (a multimodal part object) must not raise here, or
         # Hermes would refuse every compression of this conversation for a reason no retry can fix.
-        content = json.dumps(messages, ensure_ascii=False, default=str)
+        # The transcript's user rows carry ``api_content`` sidecars with the exact injected
+        # recalled-memory bytes; the checkpoint must not re-archive them (see _strip_memory_context).
+        content = json.dumps(_scrub_transcript_for_retain(messages), ensure_ascii=False, default=str)
         # Same messages -> same document: a retried compaction overwrites, it doesn't duplicate.
         document_id = f"{self._session_id}-checkpoint-{uuid.uuid5(uuid.NAMESPACE_OID, content).hex[:16]}"
         item = self._build_retain_kwargs(
